@@ -1,4 +1,4 @@
-// API du formulaire (fonction Vercel). Données dans Upstash Redis.
+// API du formulaire (fonction Vercel). Données dans Supabase.
 const crypto = require('crypto');
 
 const MAX_FILES = 3 * 1024 * 1024; // Vercel limite la taille des envois
@@ -6,18 +6,47 @@ const TYPES = ['court', 'long', 'unique', 'multiple', 'date', 'fichier'];
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 
-async function redis(...commande) {
-  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
-  if (!url || !token) throw fail(500, 'Base de données non connectée (voir LISEZMOI).');
-  const r = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + token }, body: JSON.stringify(commande) });
-  const json = await r.json();
-  if (!r.ok || json.error) throw new Error('Redis : ' + (json.error || r.status));
-  return json.result;
+// Une seule table Supabase "form_kv" (cle, champ, valeur) : voir supabase.sql
+async function table(methode, filtres, corps, prefer) {
+  const url = process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !key) throw fail(500, 'Supabase non connecté : variables SUPABASE_URL / SUPABASE_SECRET_KEY absentes.');
+  const headers = { apikey: key, 'Content-Type': 'application/json' };
+  if (key.startsWith('eyJ')) headers.Authorization = 'Bearer ' + key; // ancien format de clé
+  if (prefer) headers.Prefer = prefer;
+  const r = await fetch(url + '/rest/v1/form_kv?' + new URLSearchParams(filtres), { method: methode, headers, body: corps && JSON.stringify(corps) });
+  const texte = await r.text();
+  if (!r.ok) {
+    console.error('Supabase', r.status, texte);
+    throw fail(500, 'Erreur Supabase ' + r.status + ' : as-tu exécuté supabase.sql ? (détails dans les logs Vercel)');
+  }
+  return texte ? JSON.parse(texte) : null;
 }
-const lire = async cle => (await redis('HVALS', cle)).map(v => JSON.parse(v))
+
+// Petites opérations clé / valeur utilisées par le reste du code
+async function stock(op, cle, a, b) {
+  const un = champ => ({ cle: 'eq.' + cle, champ: 'eq.' + champ });
+  const ecrire = (champ, valeur) => table('POST', { on_conflict: 'cle,champ' }, { cle, champ, valeur }, 'resolution=merge-duplicates,return=minimal');
+  const trouver = async champ => (await table('GET', { ...un(champ), select: 'valeur' }))[0]?.valeur ?? null;
+  if (op === 'GET') return trouver('');
+  if (op === 'SET') return ecrire('', a);
+  if (op === 'DEL') return table('DELETE', un(''));
+  if (op === 'HGET') return trouver(a);
+  if (op === 'HSET') return ecrire(a, b);
+  if (op === 'HDEL') return table('DELETE', un(a));
+  if (op === 'HVALS') {
+    const tout = [];
+    for (;;) {
+      const page = await table('GET', { cle: 'eq.' + cle, select: 'valeur', order: 'champ', limit: 500, offset: tout.length });
+      if (!page.length) return tout.map(l => l.valeur);
+      tout.push(...page);
+    }
+  }
+}
+
+const lire = async cle => (await stock('HVALS', cle)).map(v => JSON.parse(v))
   .sort((a, b) => (a.date > b.date ? 1 : -1));
-const titre = async () => (await redis('GET', 'form:titre')) || 'Mon formulaire';
+const titre = async () => (await stock('GET', 'form:titre')) || 'Mon formulaire';
 
 const send = (res, code, body) => {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' });
@@ -38,11 +67,13 @@ async function requireAdmin(req) {
   if (!process.env.ADMIN_PASSWORD) throw fail(500, 'Variable ADMIN_PASSWORD manquante sur Vercel.');
   const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
   const cle = 'form:essais:' + ip;
-  if (Number(await redis('GET', cle)) >= 10) throw fail(429, 'Trop d\'essais, attends une minute.');
+  let essais = JSON.parse((await stock('GET', cle)) || 'null');
+  if (!essais || Date.now() > essais.fin) essais = { n: 0, fin: Date.now() + 60000 };
+  if (essais.n >= 10) throw fail(429, 'Trop d\'essais, attends une minute.');
   const hash = s => crypto.createHash('sha256').update(String(s)).digest();
   if (!crypto.timingSafeEqual(hash(safeDecode(req.headers['x-password'] || '')), hash(process.env.ADMIN_PASSWORD))) {
-    await redis('INCR', cle);
-    await redis('EXPIRE', cle, 60);
+    essais.n++;
+    await stock('SET', cle, JSON.stringify(essais));
     throw fail(401, 'Mot de passe incorrect.');
   }
 }
@@ -57,7 +88,7 @@ async function addQuestion(b) {
   if (['unique', 'multiple'].includes(b.type) && choix.length < 2) throw fail(400, 'Il faut au moins 2 choix différents.');
   const id = crypto.randomUUID();
   const q = { id, date: Date.now(), texte, type: b.type, choix, obligatoire: !!b.obligatoire };
-  await redis('HSET', 'form:questions', id, JSON.stringify(q));
+  await stock('HSET', 'form:questions', id, JSON.stringify(q));
 }
 
 async function addResponse(b) {
@@ -87,9 +118,9 @@ async function addResponse(b) {
   }
   if (!items.some(i => i.valeur !== null)) throw fail(400, 'Le formulaire est vide.');
   if (total > MAX_FILES) throw fail(413, 'Pièces jointes trop lourdes (3 Mo max).');
-  for (const f of files) await redis('SET', 'form:fichier:' + f.fichier, f.buffer.toString('base64'));
+  for (const f of files) await stock('SET', 'form:fichier:' + f.fichier, f.buffer.toString('base64'));
   const id = crypto.randomUUID();
-  await redis('HSET', 'form:reponses', id, JSON.stringify({ id, date: new Date().toISOString(), items }));
+  await stock('HSET', 'form:reponses', id, JSON.stringify({ id, date: new Date().toISOString(), items }));
 }
 
 module.exports = async (req, res) => {
@@ -106,19 +137,19 @@ module.exports = async (req, res) => {
     if (m === 'GET' && route === 'reponses') return send(res, 200, await lire('form:reponses'));
     if (m === 'POST' && route === 'questions') { await addQuestion(await readBody(req)); return send(res, 201, {}); }
     if (m === 'PUT' && route === 'titre') {
-      await redis('SET', 'form:titre', String((await readBody(req)).titre || '').trim().slice(0, 200) || 'Mon formulaire');
+      await stock('SET', 'form:titre', String((await readBody(req)).titre || '').trim().slice(0, 200) || 'Mon formulaire');
       return send(res, 200, {});
     }
     if (m === 'DELETE' && (match = route.match(/^questions\/([\w-]+)$/))) {
-      await redis('HDEL', 'form:questions', match[1]); return send(res, 200, {});
+      await stock('HDEL', 'form:questions', match[1]); return send(res, 200, {});
     }
     if (m === 'DELETE' && (match = route.match(/^reponses\/([\w-]+)$/))) {
-      const r = JSON.parse(await redis('HGET', 'form:reponses', match[1]));
-      for (const i of r?.items || []) if (i.type === 'fichier' && i.valeur) await redis('DEL', 'form:fichier:' + i.valeur.fichier);
-      await redis('HDEL', 'form:reponses', match[1]); return send(res, 200, {});
+      const r = JSON.parse(await stock('HGET', 'form:reponses', match[1]));
+      for (const i of r?.items || []) if (i.type === 'fichier' && i.valeur) await stock('DEL', 'form:fichier:' + i.valeur.fichier);
+      await stock('HDEL', 'form:reponses', match[1]); return send(res, 200, {});
     }
     if (m === 'GET' && (match = route.match(/^fichiers\/([0-9a-f-]{36})$/))) {
-      const data = await redis('GET', 'form:fichier:' + match[1]);
+      const data = await stock('GET', 'form:fichier:' + match[1]);
       if (data === null) throw fail(404, 'Fichier introuvable.');
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' });
       return res.end(Buffer.from(data, 'base64'));
