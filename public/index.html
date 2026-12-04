@@ -347,9 +347,34 @@ async function telecharger(v) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+// Export CSV (séparateur « ; » et BOM : s'ouvre directement dans Excel avec les accents)
+function exporterCSV(liste) {
+  if (!liste.length) throw new Error('Aucune réponse à exporter.');
+  const colonnes = [];
+  for (const r of liste) for (const i of r.items) if (!colonnes.includes(i.question)) colonnes.push(i.question);
+  const texteDe = v => v === null || v === undefined ? '' : typeof v === 'string' ? v : Array.isArray(v) ? v.join(', ')
+    : [v.texte, v.fichier && '[fichier : ' + v.nom + ']'].filter(Boolean).join(' ');
+  const cellule = t => {
+    t = String(t);
+    if (/^[=+\-@\t\r]/.test(t)) t = "'" + t; // évite l'exécution de formules dans Excel
+    return '"' + t.replace(/"/g, '""') + '"';
+  };
+  const lignes = [['Date', 'Pseudo', ...colonnes]];
+  for (const r of liste) {
+    const item = r.items.find(i => estPseudo(i.question) && textesDe(i.valeur).length);
+    const pseudo = r.pseudo || (item ? textesDe(item.valeur)[0].trim().replace(/^@/, '') : '');
+    lignes.push([new Date(r.date).toLocaleString('fr-FR'), pseudo, ...colonnes.map(c => texteDe(r.items.find(i => i.question === c)?.valeur))]);
+  }
+  const csv = '\ufeff' + lignes.map(l => l.map(cellule).join(';')).join('\r\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const a = el('a', { href: URL.createObjectURL(blob), download: 'reponses-' + new Date().toISOString().slice(0, 10) + '.csv' });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
 async function reponses() {
   const liste = await (await api('/api/reponses')).json();
-  const entete = el('div', { className: 'carte titre' }, el('h2', { textContent: liste.length + ' réponse(s)' }), bouton('Actualiser', () => afficher()));
+  const entete = el('div', { className: 'carte titre' }, el('h2', { textContent: liste.length + ' réponse(s)' }), bouton('Actualiser', () => afficher()), bouton('Exporter en CSV', async () => exporterCSV(liste)));
   // Un bloc par pseudo : on clique dessus pour voir ses réponses
   const groupes = new Map();
   for (const r of liste.slice().reverse()) {
