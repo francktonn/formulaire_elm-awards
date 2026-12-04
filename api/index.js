@@ -3,6 +3,7 @@ const crypto = require('crypto');
 
 const MAX_FILES = 3 * 1024 * 1024; // Vercel limite la taille des envois
 const TYPES = ['court', 'long', 'unique', 'multiple', 'date', 'fichier', 'mixte'];
+const AVEC_AIDE = ['court', 'long', 'mixte'];
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 
@@ -48,6 +49,8 @@ const lire = async cle => (await stock('HVALS', cle)).map(v => JSON.parse(v))
   .sort((a, b) => (a.date > b.date ? 1 : -1));
 const titre = async () => (await stock('GET', 'form:titre')) || 'Mon formulaire';
 
+const mots = async () => JSON.parse((await stock('GET', 'form:mots')) || '[]');
+
 const send = (res, code, body) => {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(body));
@@ -87,7 +90,7 @@ async function addQuestion(b) {
     : [];
   if (['unique', 'multiple'].includes(b.type) && choix.length < 2) throw fail(400, 'Il faut au moins 2 choix différents.');
   const id = crypto.randomUUID();
-  const q = { id, date: Date.now(), texte, type: b.type, choix, obligatoire: !!b.obligatoire };
+  const q = { id, date: Date.now(), texte, type: b.type, choix, obligatoire: !!b.obligatoire, aide: AVEC_AIDE.includes(b.type) && !!b.aide };
   await stock('HSET', 'form:questions', id, JSON.stringify(q));
 }
 
@@ -131,7 +134,10 @@ module.exports = async (req, res) => {
     const route = u.searchParams.get('route') ?? u.pathname.replace(/^\/api\/?/, '');
     const m = req.method;
     let match;
-    if (m === 'GET' && route === 'form') return send(res, 200, { titre: await titre(), questions: await lire('form:questions') });
+    if (m === 'GET' && route === 'form') return send(res, 200, {
+      titre: await titre(), description: (await stock('GET', 'form:description')) || '', questions: await lire('form:questions'),
+    });
+    if (m === 'GET' && route === 'mots') return send(res, 200, await mots());
     if (m === 'POST' && route === 'reponses') { await addResponse(await readBody(req)); return send(res, 201, {}); }
 
     // Tout ce qui suit est réservé à l'administrateur
@@ -139,7 +145,24 @@ module.exports = async (req, res) => {
     if (m === 'GET' && route === 'reponses') return send(res, 200, await lire('form:reponses'));
     if (m === 'POST' && route === 'questions') { await addQuestion(await readBody(req)); return send(res, 201, {}); }
     if (m === 'PUT' && route === 'titre') {
-      await stock('SET', 'form:titre', String((await readBody(req)).titre || '').trim().slice(0, 200) || 'Mon formulaire');
+      const b = await readBody(req);
+      await stock('SET', 'form:titre', String(b.titre || '').trim().slice(0, 200) || 'Mon formulaire');
+      await stock('SET', 'form:description', String(b.description || '').trim().slice(0, 3000));
+      return send(res, 200, {});
+    }
+    if (m === 'PUT' && route === 'mots') {
+      const b = await readBody(req);
+      const liste = [...new Set((Array.isArray(b.mots) ? b.mots : []).map(v => String(v).trim().slice(0, 200)).filter(Boolean))];
+      const json = JSON.stringify(liste);
+      if (liste.length > 20000 || json.length > 1000000) throw fail(413, 'Liste trop grande (20 000 mots maximum).');
+      await stock('SET', 'form:mots', json);
+      return send(res, 200, {});
+    }
+    if (m === 'PUT' && (match = route.match(/^questions\/([\w-]+)$/))) {
+      const q = JSON.parse(await stock('HGET', 'form:questions', match[1]));
+      if (!q || !AVEC_AIDE.includes(q.type)) throw fail(404, 'Question introuvable.');
+      q.aide = !!(await readBody(req)).aide;
+      await stock('HSET', 'form:questions', q.id, JSON.stringify(q));
       return send(res, 200, {});
     }
     if (m === 'DELETE' && (match = route.match(/^questions\/([\w-]+)$/))) {

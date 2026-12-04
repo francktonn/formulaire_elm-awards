@@ -20,7 +20,10 @@
   .principal, .secondaire { padding: 9px 18px; border-radius: 6px; font: inherit; cursor: pointer; border: 1px solid #5b3cc4; }
   .principal { background: #5b3cc4; color: #fff; } .secondaire { background: #fff; color: #5b3cc4; }
   .carte p { white-space: pre-line; }
-  .requis { color: #c5221f; } .aide { color: #5f6368; font-size: .9rem; }
+  .requis { color: #c5221f; }
+  .suggestions { border: 1px solid #bbb; border-radius: 6px; margin: 4px 0; overflow: hidden; }
+  .suggestions button { display: block; width: 100%; text-align: left; background: #fff; border: 0; padding: 8px 10px; font: inherit; cursor: pointer; }
+  .suggestions button:hover, .suggestions button.choisi { background: #e8e3f8; } .aide { color: #5f6368; font-size: .9rem; }
   #message { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #202124; color: #fff; padding: 10px 16px; border-radius: 6px; }
 </style>
 </head>
@@ -35,6 +38,7 @@
 <script>
 const main = document.querySelector('main');
 const TYPES = { court: 'Réponse courte', long: 'Paragraphe', unique: 'Choix unique', multiple: 'Cases à cocher', date: 'Date', fichier: 'Pièce jointe', mixte: 'Texte et/ou pièce jointe' };
+const AVEC_AIDE = ['court', 'long', 'mixte'];
 let motDePasse = '', onglet = 'questions', timer;
 
 // Crée un élément. Le texte passe par textContent : pas d'injection HTML.
@@ -88,9 +92,157 @@ const enBase64 = fichier => new Promise((ok, ko) => {
   r.readAsDataURL(fichier);
 });
 
+// ---------- Recherche intelligente ----------
+const simplifier = s => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/œ/g, 'oe').replace(/’/g, "'");
+
+// Nombre de fautes entre ce qui est tapé et le DÉBUT du mot (lettre en trop, manquante, fausse ou inversée)
+function fautes(saisie, mot) {
+  let avant = null, ligne = Array.from({ length: mot.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= saisie.length; i++) {
+    const suivante = [i];
+    for (let j = 1; j <= mot.length; j++) {
+      let d = Math.min(ligne[j] + 1, suivante[j - 1] + 1, ligne[j - 1] + (saisie[i - 1] === mot[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && saisie[i - 1] === mot[j - 2] && saisie[i - 2] === mot[j - 1]) d = Math.min(d, avant[j - 2] + 1);
+      suivante.push(d);
+    }
+    avant = ligne; ligne = suivante;
+  }
+  return Math.min(...ligne);
+}
+
+// Ordre : commence par la saisie, puis la contient, puis ressemble (fautes de frappe)
+function chercher(index, saisie) {
+  const s = simplifier(saisie);
+  if (s.length < 2) return [];
+  const tolerance = s.length < 4 ? 0 : s.length < 7 ? 1 : 2;
+  const trouves = [];
+  for (const { mot, cle } of index) {
+    let score = cle.startsWith(s) ? 0 : cle.includes(s) ? 1 : null;
+    if (score === null && tolerance && s.length <= 40) {
+      const n = fautes(s, cle.slice(0, s.length + tolerance));
+      if (n <= tolerance) score = 1 + n;
+    }
+    if (score !== null && mot !== saisie) trouves.push({ mot, score });
+  }
+  return trouves.sort((a, b) => a.score - b.score || a.mot.length - b.mot.length).slice(0, 6).map(t => t.mot);
+}
+
+function aider(champ, index) {
+  const liste = el('div', { className: 'suggestions', hidden: true });
+  let choisi = -1, debut = 0, fin = 0;
+  const fermer = () => { liste.hidden = true; liste.replaceChildren(); choisi = -1; };
+  const prendre = mot => {
+    champ.setRangeText(mot, debut, fin, 'end');
+    fermer(); champ.focus();
+  };
+  champ.autocomplete = 'off';
+  champ.addEventListener('input', () => {
+    // champ court : toute la saisie ; texte long : le mot sous le curseur
+    if (champ.tagName === 'INPUT') { debut = 0; fin = champ.value.length; }
+    else {
+      const curseur = champ.selectionStart;
+      debut = curseur - champ.value.slice(0, curseur).match(/[^\s.,;:!?()"]*$/)[0].length;
+      fin = curseur + champ.value.slice(curseur).match(/^[^\s.,;:!?()"]*/)[0].length;
+    }
+    fermer();
+    for (const mot of chercher(index, champ.value.slice(debut, fin).trim())) {
+      liste.append(el('button', { type: 'button', tabIndex: -1, textContent: mot,
+        onmousedown: e => e.preventDefault(), onclick: () => prendre(mot) }));
+    }
+    liste.hidden = !liste.children.length;
+  });
+  champ.addEventListener('keydown', e => {
+    if (liste.hidden) return;
+    const n = liste.children.length;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      choisi = e.key === 'ArrowDown' ? (choisi + 1) % n : (choisi <= 0 ? n - 1 : choisi - 1);
+      [...liste.children].forEach((b, i) => b.classList.toggle('choisi', i === choisi));
+    } else if ((e.key === 'Enter' || e.key === 'Tab') && choisi >= 0) {
+      e.preventDefault(); prendre(liste.children[choisi].textContent);
+    } else if (e.key === 'Escape') fermer();
+  });
+  champ.addEventListener('blur', fermer);
+  champ.after(liste);
+}
+
+// ---------- Lecture du CSV ----------
+function lireCSV(texte) {
+  const premiere = texte.split(/\r?\n/)[0];
+  const sep = [';', '\t', ','].sort((a, b) => premiere.split(b).length - premiere.split(a).length)[0];
+  const lignes = [[]];
+  let cellule = '', guillemets = false;
+  for (let i = 0; i < texte.length; i++) {
+    const c = texte[i];
+    if (guillemets) {
+      if (c !== '"') cellule += c;
+      else if (texte[i + 1] === '"') { cellule += '"'; i++; }
+      else guillemets = false;
+    } else if (c === '"' && !cellule) guillemets = true;
+    else if (c === sep) { lignes.at(-1).push(cellule); cellule = ''; }
+    else if (c === '\n') { lignes.at(-1).push(cellule); cellule = ''; lignes.push([]); }
+    else if (c !== '\r') cellule += c;
+  }
+  lignes.at(-1).push(cellule);
+  return lignes.filter(l => l.some(v => v.trim()));
+}
+
+async function carteCSV() {
+  const actuels = await (await api('/api/mots')).json();
+  const champ = el('input', { type: 'file', accept: '.csv,text/csv' });
+  const colonne = el('select');
+  const titres = el('input', { type: 'checkbox' });
+  const apercu = el('p', { className: 'aide' });
+  const reglages = el('div', { hidden: true },
+    el('label', {}, titres, ' La première ligne contient les titres des colonnes'),
+    el('label', {}, 'Colonne à utiliser', colonne), apercu);
+  let lignes = [];
+  const mots = () => [...new Set(lignes.slice(titres.checked ? 1 : 0).map(l => (l[colonne.value] || '').trim()).filter(Boolean))];
+  const montrer = () => apercu.textContent = mots().length + ' mot(s), par exemple : ' + mots().slice(0, 5).join(', ');
+  const colonnes = () => {
+    const choix = colonne.value || '0';
+    const n = lignes.reduce((max, l) => Math.max(max, l.length), 0);
+    colonne.replaceChildren(...Array.from({ length: n }, (_, i) =>
+      el('option', { value: i, textContent: (titres.checked && lignes[0][i]) || 'Colonne ' + (i + 1) })));
+    colonne.value = choix < n ? choix : '0';
+    montrer();
+  };
+  champ.onchange = async () => {
+    reglages.hidden = true; lignes = [];
+    const f = champ.files[0];
+    if (!f) return;
+    if (f.size > 3 * 1024 * 1024) return message('CSV trop lourd (3 Mo max).');
+    const octets = await f.arrayBuffer();
+    let texte;
+    // Excel exporte souvent en Windows-1252 : on s'adapte pour garder les accents
+    try { texte = new TextDecoder('utf-8', { fatal: true }).decode(octets); }
+    catch { texte = new TextDecoder('windows-1252').decode(octets); }
+    lignes = lireCSV(texte);
+    if (!lignes.length) return message('Ce fichier est vide.');
+    colonne.value = ''; colonnes(); reglages.hidden = false;
+  };
+  titres.onchange = colonnes;
+  colonne.onchange = montrer;
+  return el('div', { className: 'carte' },
+    el('h2', { textContent: 'Aide à la saisie (fichier CSV)' }),
+    el('p', { className: 'aide', textContent: actuels.length ? actuels.length + ' mot(s) enregistré(s). Un nouvel import les remplace.' : 'Aucun fichier importé.' }),
+    el('p', { className: 'aide', textContent: 'Attention : les participants peuvent voir cette liste. N\'y mets rien de confidentiel.' }),
+    champ, reglages,
+    el('p', {}, bouton('Importer', async () => {
+      if (!mots().length) return message('Choisis d\'abord un CSV.');
+      await api('/api/mots', 'PUT', { mots: mots() }); await afficher(); message('Liste importée.');
+    }), actuels.length > 0 && bouton('Retirer la liste', async () => {
+      if (!confirm('Retirer la liste de mots ?')) return;
+      await api('/api/mots', 'PUT', { mots: [] }); await afficher();
+    })));
+}
+
 async function questions() {
-  const { titre, questions } = await (await api('/api/form')).json();
-  const entete = el('div', { className: 'carte titre' }, el('h1', { textContent: titre }));
+  const { titre, description, questions } = await (await api('/api/form')).json();
+  const entete = el('div', { className: 'carte titre' }, el('h1', { textContent: titre }),
+    description && el('p', { textContent: description }));
+  const liste = questions.some(q => q.aide) ? await (await api('/api/mots')).json() : [];
+  const index = liste.map(mot => ({ mot, cle: simplifier(mot) }));
   if (!questions.length) return [entete, el('div', { className: 'carte', textContent: 'Aucune question pour le moment. Ajoutes-en dans « Paramètres ».' })];
 
   const lecteurs = {};
@@ -132,6 +284,8 @@ async function questions() {
       carte.append(champ);
       lecteurs[q.id] = () => champ.value;
     }
+    const zoneTexte = carte.querySelector('input[type=text], textarea');
+    if (q.aide && zoneTexte && index.length) aider(zoneTexte, index);
     return carte;
   });
 
@@ -178,37 +332,56 @@ async function reponses() {
 }
 
 async function parametres() {
-  const { titre, questions } = await (await api('/api/form')).json();
+  const { titre, description, questions } = await (await api('/api/form')).json();
   await api('/api/reponses'); // vérifie le mot de passe
 
   const champTitre = el('input', { type: 'text', value: titre });
-  const carteTitre = el('div', { className: 'carte titre' }, el('h2', { textContent: 'Titre du formulaire' }), champTitre,
-    el('p', {}, bouton('Enregistrer', async () => { await api('/api/titre', 'PUT', { titre: champTitre.value }); message('Titre enregistré.'); })));
+  const champDescription = el('textarea', { rows: 4, value: description, maxLength: 3000 });
+  const carteTitre = el('div', { className: 'carte titre' }, el('h2', { textContent: 'Présentation du formulaire' }),
+    el('label', {}, 'Titre', champTitre), el('label', {}, 'Description', champDescription),
+    el('p', {}, bouton('Enregistrer', async () => {
+      await api('/api/titre', 'PUT', { titre: champTitre.value, description: champDescription.value }); message('Enregistré.');
+    })));
 
   const texte = el('input', { type: 'text', required: true });
   const type = el('select', {}, ...Object.entries(TYPES).map(([value, textContent]) => el('option', { value, textContent })));
   const choix = el('textarea', { rows: 4 });
   const blocChoix = el('label', { hidden: true }, 'Choix possibles (un par ligne)', choix);
   const obligatoire = el('input', { type: 'checkbox' });
-  type.onchange = () => blocChoix.hidden = !['unique', 'multiple'].includes(type.value);
+  const aide = el('input', { type: 'checkbox' });
+  const blocAide = el('label', {}, aide, ' Proposer l\'aide à la saisie (mots du CSV)');
+  type.onchange = () => {
+    blocChoix.hidden = !['unique', 'multiple'].includes(type.value);
+    blocAide.hidden = !AVEC_AIDE.includes(type.value);
+  };
   const form = el('form', { className: 'carte' },
     el('h2', { textContent: 'Ajouter une question' }),
     el('label', {}, 'Question', texte),
     el('label', {}, 'Comment répondre ?', type),
     blocChoix,
     el('label', {}, obligatoire, ' Réponse obligatoire'),
+    blocAide,
     el('button', { className: 'principal', textContent: 'Ajouter' }));
   form.onsubmit = async e => {
     e.preventDefault();
     try {
-      await api('/api/questions', 'POST', { texte: texte.value, type: type.value, choix: choix.value.split('\n'), obligatoire: obligatoire.checked });
+      await api('/api/questions', 'POST', { texte: texte.value, type: type.value, choix: choix.value.split('\n'), obligatoire: obligatoire.checked, aide: aide.checked });
       await afficher(); message('Question ajoutée.');
     } catch (err) { message(err.message); }
   };
 
-  return [carteTitre, form, ...questions.map(q => el('div', { className: 'carte' },
+  const interrupteur = q => {
+    const coche = el('input', { type: 'checkbox', checked: !!q.aide });
+    coche.onchange = () => api('/api/questions/' + q.id, 'PUT', { aide: coche.checked })
+      .then(() => message('Enregistré.'))
+      .catch(e => { coche.checked = !coche.checked; message(e.message); });
+    return el('label', {}, coche, ' Aide à la saisie');
+  };
+
+  return [carteTitre, await carteCSV(), form, ...questions.map(q => el('div', { className: 'carte' },
     el('h3', { textContent: q.texte }),
     el('p', { className: 'aide', textContent: TYPES[q.type] + (q.obligatoire ? ' · obligatoire' : '') + (q.choix.length ? ' · ' + q.choix.join(', ') : '') }),
+    AVEC_AIDE.includes(q.type) && interrupteur(q),
     bouton('Supprimer', async () => {
       if (!confirm('Supprimer cette question ?')) return;
       await api('/api/questions/' + q.id, 'DELETE'); await afficher();
