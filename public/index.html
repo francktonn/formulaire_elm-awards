@@ -132,18 +132,17 @@ function aider(champ, index) {
   let choisi = -1, debut = 0, fin = 0;
   const fermer = () => { liste.hidden = true; liste.replaceChildren(); choisi = -1; };
   const prendre = mot => {
-    champ.setRangeText(mot, debut, fin, 'end');
+    // on ajoute un espace pour enchaîner directement sur le mot suivant
+    const espace = /^\s/.test(champ.value.slice(fin)) ? '' : ' ';
+    champ.setRangeText(mot + espace, debut, fin, 'end');
     fermer(); champ.focus();
   };
   champ.autocomplete = 'off';
   champ.addEventListener('input', () => {
-    // champ court : toute la saisie ; texte long : le mot sous le curseur
-    if (champ.tagName === 'INPUT') { debut = 0; fin = champ.value.length; }
-    else {
-      const curseur = champ.selectionStart;
-      debut = curseur - champ.value.slice(0, curseur).match(/[^\s.,;:!?()"]*$/)[0].length;
-      fin = curseur + champ.value.slice(curseur).match(/^[^\s.,;:!?()"]*/)[0].length;
-    }
+    // on cherche seulement le mot sous le curseur : un espace démarre une nouvelle recherche
+    const curseur = champ.selectionStart;
+    debut = curseur - champ.value.slice(0, curseur).match(/[^\s.,;:!?()"@]*$/)[0].length;
+    fin = curseur + champ.value.slice(curseur).match(/^[^\s.,;:!?()"@]*/)[0].length;
     fermer();
     for (const mot of chercher(index, champ.value.slice(debut, fin).trim())) {
       liste.append(el('button', { type: 'button', tabIndex: -1, textContent: mot,
