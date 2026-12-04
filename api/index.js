@@ -81,6 +81,13 @@ async function requireAdmin(req) {
   }
 }
 
+// La question « Pseudo Twitch » identifie le participant (la première dont le titre le contient)
+const estPseudo = texte => /pseudo\s*(sur\s+|de\s+)?twitch/i.test(texte);
+const questionPseudo = questions => questions.find(q => ['court', 'long', 'mixte'].includes(q.type) && estPseudo(q.texte));
+// Découpe un texte en pseudos : sans majuscules, ni @, ni caractères invisibles
+const jetons = texte => String(texte).normalize('NFKC').replace(/\p{Cf}/gu, '').toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
+const textesDe = v => (!v ? [] : typeof v === 'string' ? [v] : Array.isArray(v) ? v : v.texte ? [v.texte] : []);
+
 async function addQuestion(b) {
   const texte = String(b.texte || '').trim().slice(0, 500);
   if (!texte) throw fail(400, 'Écris le texte de la question.');
@@ -97,7 +104,15 @@ async function addQuestion(b) {
 async function addResponse(b) {
   const valeurs = b.valeurs || {};
   const items = []; const files = []; let total = 0;
-  for (const q of await lire('form:questions')) {
+  const questions = await lire('form:questions');
+  const identite = questionPseudo(questions);
+  let moi = null;
+  if (identite) {
+    const saisie = textesDe(valeurs[identite.id])[0]?.trim() || '';
+    if (!/^@?[A-Za-z0-9_]{2,30}$/.test(saisie)) throw fail(400, 'Écris ton pseudo Twitch (un seul, sans espace).');
+    moi = jetons(saisie)[0];
+  }
+  for (const q of questions) {
     const v = valeurs[q.id];
     let valeur = null;
     if (q.type === 'fichier' || q.type === 'mixte') {
@@ -120,6 +135,11 @@ async function addResponse(b) {
     if (valeur === null && q.obligatoire) throw fail(400, 'Question obligatoire : ' + q.texte);
     // on garde le texte de la question : la réponse reste lisible si on la supprime ensuite
     items.push({ question: q.texte, type: q.type, valeur });
+  }
+  for (const [n, item] of items.entries()) {
+    if (moi && questions[n] !== identite && textesDe(item.valeur).some(t => jetons(t).includes(moi))) {
+      throw fail(400, 'Tu ne peux pas voter pour toi-même : ' + item.question);
+    }
   }
   if (!items.some(i => i.valeur !== null)) throw fail(400, 'Le formulaire est vide.');
   if (total > MAX_FILES) throw fail(413, 'Pièces jointes trop lourdes (3 Mo max).');
