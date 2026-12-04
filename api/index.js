@@ -2,7 +2,7 @@
 const crypto = require('crypto');
 
 const MAX_FILES = 3 * 1024 * 1024; // Vercel limite la taille des envois
-const TYPES = ['court', 'long', 'unique', 'multiple', 'date', 'fichier'];
+const TYPES = ['court', 'long', 'unique', 'multiple', 'date', 'fichier', 'mixte'];
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 
@@ -97,7 +97,7 @@ async function addResponse(b) {
   for (const q of await lire('form:questions')) {
     const v = valeurs[q.id];
     let valeur = null;
-    if (q.type === 'fichier') {
+    if (q.type === 'fichier' || q.type === 'mixte') {
       if (v && typeof v.data === 'string') {
         const buffer = Buffer.from(v.data, 'base64');
         total += buffer.length;
@@ -105,6 +105,8 @@ async function addResponse(b) {
         files.push({ fichier, buffer });
         valeur = { fichier, nom: String(v.nom || 'fichier').slice(0, 200) };
       }
+      const texte = q.type === 'mixte' && typeof v?.texte === 'string' ? v.texte.trim().slice(0, 5000) : '';
+      if (texte) valeur = { ...valeur, texte };
     } else if (q.type === 'multiple') {
       const list = Array.isArray(v) ? q.choix.filter(c => v.includes(c)) : [];
       if (list.length) valeur = list;
@@ -145,7 +147,7 @@ module.exports = async (req, res) => {
     }
     if (m === 'DELETE' && (match = route.match(/^reponses\/([\w-]+)$/))) {
       const r = JSON.parse(await stock('HGET', 'form:reponses', match[1]));
-      for (const i of r?.items || []) if (i.type === 'fichier' && i.valeur) await stock('DEL', 'form:fichier:' + i.valeur.fichier);
+      for (const i of r?.items || []) if (i.valeur?.fichier) await stock('DEL', 'form:fichier:' + i.valeur.fichier);
       await stock('HDEL', 'form:reponses', match[1]); return send(res, 200, {});
     }
     if (m === 'GET' && (match = route.match(/^fichiers\/([0-9a-f-]{36})$/))) {

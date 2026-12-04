@@ -19,6 +19,7 @@
   label { display: block; margin: 8px 0; }
   .principal, .secondaire { padding: 9px 18px; border-radius: 6px; font: inherit; cursor: pointer; border: 1px solid #5b3cc4; }
   .principal { background: #5b3cc4; color: #fff; } .secondaire { background: #fff; color: #5b3cc4; }
+  .carte p { white-space: pre-line; }
   .requis { color: #c5221f; } .aide { color: #5f6368; font-size: .9rem; }
   #message { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #202124; color: #fff; padding: 10px 16px; border-radius: 6px; }
 </style>
@@ -33,7 +34,7 @@
 <div id="message" role="status" hidden></div>
 <script>
 const main = document.querySelector('main');
-const TYPES = { court: 'Réponse courte', long: 'Paragraphe', unique: 'Choix unique', multiple: 'Cases à cocher', date: 'Date', fichier: 'Pièce jointe' };
+const TYPES = { court: 'Réponse courte', long: 'Paragraphe', unique: 'Choix unique', multiple: 'Cases à cocher', date: 'Date', fichier: 'Pièce jointe', mixte: 'Texte et/ou pièce jointe' };
 let motDePasse = '', onglet = 'questions', timer;
 
 // Crée un élément. Le texte passe par textContent : pas d'injection HTML.
@@ -113,6 +114,17 @@ async function questions() {
         if (f.size > 3 * 1024 * 1024) throw new Error('Fichier trop lourd (3 Mo max).');
         return enBase64(f);
       };
+    } else if (q.type === 'mixte') {
+      const zone = el('textarea', { rows: 4, placeholder: 'Ta réponse' });
+      zone.setAttribute('aria-label', q.texte);
+      const champ = el('input', { type: 'file' });
+      carte.append(zone, champ, el('p', { className: 'aide', textContent: 'Écris un texte, joins un fichier, ou les deux (3 Mo maximum au total).' }));
+      lecteurs[q.id] = async () => {
+        const f = champ.files[0], texte = zone.value.trim();
+        if (requis && !f && !texte) throw new Error('Écris un texte ou joins un fichier : ' + q.texte);
+        if (!f && !texte) return null;
+        return { texte, ...(f && await enBase64(f)) };
+      };
     } else {
       const champ = q.type === 'long' ? el('textarea', { rows: 4 }) : el('input', { type: q.type === 'date' ? 'date' : 'text' });
       champ.required = requis;
@@ -155,9 +167,10 @@ async function reponses() {
     el('p', { className: 'aide', textContent: new Date(r.date).toLocaleString('fr-FR') }),
     ...r.items.map(i => el('div', {},
       el('h3', { textContent: i.question }),
-      el('p', {}, i.valeur === null ? '—'
-        : i.type === 'fichier' ? bouton('Télécharger ' + i.valeur.nom, () => telecharger(i.valeur))
-        : Array.isArray(i.valeur) ? i.valeur.join(', ') : i.valeur))),
+      i.valeur?.texte && el('p', { textContent: i.valeur.texte }),
+      i.valeur?.fichier && el('p', {}, bouton('Télécharger ' + i.valeur.nom, () => telecharger(i.valeur))),
+      (i.valeur === null || typeof i.valeur === 'string' || Array.isArray(i.valeur)) &&
+        el('p', { textContent: i.valeur === null ? '—' : [].concat(i.valeur).join(', ') }))),
     bouton('Supprimer', async () => {
       if (!confirm('Supprimer cette réponse ?')) return;
       await api('/api/reponses/' + r.id, 'DELETE'); await afficher();
