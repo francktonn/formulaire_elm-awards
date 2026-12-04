@@ -347,24 +347,25 @@ async function telecharger(v) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-// Export CSV (séparateur « ; » et BOM : s'ouvre directement dans Excel avec les accents)
-function exporterCSV(liste) {
+// Export CSV : une colonne par question (dans l'ordre du formulaire), les réponses en dessous.
+// Séparateur « ; » et BOM : s'ouvre directement dans Excel avec les accents.
+async function exporterCSV(liste) {
   if (!liste.length) throw new Error('Aucune réponse à exporter.');
-  const colonnes = [];
+  const { questions } = await (await api('/api/form')).json();
+  const colonnes = questions.map(q => q.texte);
+  // questions supprimées depuis : leurs anciennes réponses sont gardées, à la fin
   for (const r of liste) for (const i of r.items) if (!colonnes.includes(i.question)) colonnes.push(i.question);
   const texteDe = v => v === null || v === undefined ? '' : typeof v === 'string' ? v : Array.isArray(v) ? v.join(', ')
     : [v.texte, v.fichier && '[fichier : ' + v.nom + ']'].filter(Boolean).join(' ');
+  const reponsesDe = c => liste.map(r => texteDe(r.items.find(i => i.question === c)?.valeur)).filter(Boolean);
+  const piles = colonnes.map(reponsesDe);
   const cellule = t => {
     t = String(t);
     if (/^[=+\-@\t\r]/.test(t)) t = "'" + t; // évite l'exécution de formules dans Excel
     return '"' + t.replace(/"/g, '""') + '"';
   };
-  const lignes = [['Date', 'Pseudo', ...colonnes]];
-  for (const r of liste) {
-    const item = r.items.find(i => estPseudo(i.question) && textesDe(i.valeur).length);
-    const pseudo = r.pseudo || (item ? textesDe(item.valeur)[0].trim().replace(/^@/, '') : '');
-    lignes.push([new Date(r.date).toLocaleString('fr-FR'), pseudo, ...colonnes.map(c => texteDe(r.items.find(i => i.question === c)?.valeur))]);
-  }
+  const lignes = [colonnes];
+  for (let n = 0; n < Math.max(...piles.map(p => p.length)); n++) lignes.push(piles.map(p => p[n] ?? ''));
   const csv = '\ufeff' + lignes.map(l => l.map(cellule).join(';')).join('\r\n');
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
   const a = el('a', { href: URL.createObjectURL(blob), download: 'reponses-' + new Date().toISOString().slice(0, 10) + '.csv' });
@@ -374,7 +375,7 @@ function exporterCSV(liste) {
 
 async function reponses() {
   const liste = await (await api('/api/reponses')).json();
-  const entete = el('div', { className: 'carte titre' }, el('h2', { textContent: liste.length + ' réponse(s)' }), bouton('Actualiser', () => afficher()), bouton('Exporter en CSV', async () => exporterCSV(liste)));
+  const entete = el('div', { className: 'carte titre' }, el('h2', { textContent: liste.length + ' réponse(s)' }), bouton('Actualiser', () => afficher()), bouton('Exporter en CSV', () => exporterCSV(liste)));
   // Un bloc par pseudo : on clique dessus pour voir ses réponses
   const groupes = new Map();
   for (const r of liste.slice().reverse()) {
