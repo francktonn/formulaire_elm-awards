@@ -17,6 +17,7 @@ async function table(methode, filtres, corps, prefer) {
   if (prefer) headers.Prefer = prefer;
   const r = await fetch(url + '/rest/v1/form_kv?' + new URLSearchParams(filtres), { method: methode, headers, body: corps && JSON.stringify(corps) });
   const texte = await r.text();
+  if (r.status === 409) throw fail(409, 'Déjà enregistré.');
   if (!r.ok) {
     console.error('Supabase', r.status, texte);
     throw fail(500, 'Erreur Supabase ' + r.status + ' : as-tu exécuté supabase.sql ? (détails dans les logs Vercel)');
@@ -34,6 +35,8 @@ async function stock(op, cle, a, b) {
   if (op === 'DEL') return table('DELETE', un(''));
   if (op === 'HGET') return trouver(a);
   if (op === 'HSET') return ecrire(a, b);
+  // ajout seul : la clé primaire refuse un doublon, même si deux envois arrivent en même temps
+  if (op === 'HADD') return table('POST', {}, { cle, champ: a, valeur: b }, 'return=minimal');
   if (op === 'HDEL') return table('DELETE', un(a));
   if (op === 'HVALS') {
     const tout = [];
@@ -87,6 +90,10 @@ const questionPseudo = questions => questions.find(q => ['court', 'long', 'mixte
 // Découpe un texte en pseudos : sans majuscules, ni @, ni caractères invisibles
 const jetons = texte => String(texte).normalize('NFKC').replace(/\p{Cf}/gu, '').toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
 const textesDe = v => (!v ? [] : typeof v === 'string' ? [v] : Array.isArray(v) ? v : v.texte ? [v.texte] : []);
+
+// Pseudo d'une réponse enregistrée (les anciennes n'ont pas le champ "pseudo")
+const pseudoDe = r => r.pseudo || jetons(textesDe(r.items.find(i => estPseudo(i.question) && textesDe(i.valeur).length)?.valeur)[0] || '')[0] || null;
+const DEJA = 'Ce pseudo Twitch a déjà envoyé le formulaire.';
 
 async function addQuestion(b) {
   const texte = String(b.texte || '').trim().slice(0, 500);
@@ -143,9 +150,19 @@ async function addResponse(b) {
   }
   if (!items.some(i => i.valeur !== null)) throw fail(400, 'Le formulaire est vide.');
   if (total > MAX_FILES) throw fail(413, 'Pièces jointes trop lourdes (3 Mo max).');
-  for (const f of files) await stock('SET', 'form:fichier:' + f.fichier, f.buffer.toString('base64'));
   const id = crypto.randomUUID();
-  await stock('HSET', 'form:reponses', id, JSON.stringify({ id, date: new Date().toISOString(), items }));
+  if (moi) {
+    if ((await lire('form:reponses')).some(r => pseudoDe(r) === moi)) throw fail(409, DEJA);
+    try { await stock('HADD', 'form:votants', moi, id); } // on réserve le pseudo
+    catch (e) { throw e.code === 409 ? fail(409, DEJA) : e; }
+  }
+  try {
+    for (const f of files) await stock('SET', 'form:fichier:' + f.fichier, f.buffer.toString('base64'));
+    await stock('HSET', 'form:reponses', id, JSON.stringify({ id, date: new Date().toISOString(), pseudo: moi, items }));
+  } catch (e) {
+    if (moi) await stock('HDEL', 'form:votants', moi); // envoi raté : le pseudo reste libre
+    throw e;
+  }
 }
 
 module.exports = async (req, res) => {
@@ -201,7 +218,11 @@ module.exports = async (req, res) => {
     if (m === 'DELETE' && (match = route.match(/^reponses\/([\w-]+)$/))) {
       const r = JSON.parse(await stock('HGET', 'form:reponses', match[1]));
       for (const i of r?.items || []) if (i.valeur?.fichier) await stock('DEL', 'form:fichier:' + i.valeur.fichier);
-      await stock('HDEL', 'form:reponses', match[1]); return send(res, 200, {});
+      await stock('HDEL', 'form:reponses', match[1]);
+      // supprimer la réponse d'une personne lui permet de recommencer
+      const pseudo = r && pseudoDe(r);
+      if (pseudo && !(await lire('form:reponses')).some(x => pseudoDe(x) === pseudo)) await stock('HDEL', 'form:votants', pseudo);
+      return send(res, 200, {});
     }
     if (m === 'GET' && (match = route.match(/^fichiers\/([0-9a-f-]{36})$/))) {
       const data = await stock('GET', 'form:fichier:' + match[1]);
