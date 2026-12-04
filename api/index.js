@@ -170,6 +170,16 @@ module.exports = async (req, res) => {
       await stock('SET', 'form:description', String(b.description || '').trim().slice(0, 3000));
       return send(res, 200, {});
     }
+    if (m === 'PUT' && route === 'ordre') {
+      const ids = (await readBody(req)).ids;
+      const questions = await lire('form:questions');
+      if (!Array.isArray(ids) || ids.length !== questions.length || new Set(ids).size !== ids.length || !questions.every(q => ids.includes(q.id))) {
+        throw fail(409, 'La liste des questions a changé, recharge la page.');
+      }
+      // "date" sert de position ; une nouvelle question (date actuelle) arrive toujours à la fin
+      for (const q of questions) await stock('HSET', 'form:questions', q.id, JSON.stringify({ ...q, date: ids.indexOf(q.id) }));
+      return send(res, 200, {});
+    }
     if (m === 'PUT' && route === 'mots') {
       const b = await readBody(req);
       const liste = [...new Set((Array.isArray(b.mots) ? b.mots : []).map(v => String(v).trim().slice(0, 200)).filter(Boolean))];

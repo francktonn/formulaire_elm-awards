@@ -21,6 +21,7 @@
   .principal { background: #5b3cc4; color: #fff; } .secondaire { background: #fff; color: #5b3cc4; }
   .carte p { white-space: pre-line; }
   .requis { color: #c5221f; }
+  button:disabled { opacity: .4; cursor: default; }
   summary { cursor: pointer; font-weight: 600; }
   .envoi { border-top: 1px solid #dadce0; margin-top: 14px; padding-top: 6px; }
   .suggestions { border: 1px solid #bbb; border-radius: 6px; margin: 4px 0; overflow: hidden; }
@@ -430,8 +431,24 @@ async function parametres() {
       ? 'Actif : « ' + identite.texte + ' » est le pseudo du participant (toujours obligatoire).'
       : 'Inactif : ajoute une question « Pseudo Twitch » (réponse courte).' }));
 
-  return [carteTitre, protection, await carteCSV(), form, ...questions.map(q => el('div', { className: 'carte' },
-    el('h3', { textContent: q.texte }),
+  const deplacer = async (n, pas) => {
+    const ids = questions.map(q => q.id);
+    [ids[n], ids[n + pas]] = [ids[n + pas], ids[n]];
+    main.querySelectorAll('.ordre button').forEach(b => b.disabled = true); // évite deux déplacements en même temps
+    try { await api('/api/ordre', 'PUT', { ids }); }
+    finally { await afficher(); }
+  };
+  const fleches = n => {
+    const monter = bouton('↑ Monter', () => deplacer(n, -1));
+    const descendre = bouton('↓ Descendre', () => deplacer(n, 1));
+    monter.disabled = n === 0;
+    descendre.disabled = n === questions.length - 1;
+    return el('p', { className: 'ordre' }, monter, ' ', descendre);
+  };
+
+  return [carteTitre, protection, await carteCSV(), form, ...questions.map((q, n) => el('div', { className: 'carte' },
+    el('h3', { textContent: (n + 1) + '. ' + q.texte }),
+    fleches(n),
     el('p', { className: 'aide', textContent: TYPES[q.type] + (q.obligatoire ? ' · obligatoire' : '') + (q.choix.length ? ' · ' + q.choix.join(', ') : '') }),
     AVEC_AIDE.includes(q.type) && interrupteur(q),
     bouton('Supprimer', async () => {
