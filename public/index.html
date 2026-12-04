@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Formulaire</title>
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #eef0f8; color: #202124; }
+  header { background: #fff; border-bottom: 1px solid #dadce0; text-align: center; }
+  nav button { background: none; border: 0; border-bottom: 3px solid transparent; padding: 14px 18px; font: inherit; cursor: pointer; }
+  nav button.actif { border-color: #5b3cc4; color: #5b3cc4; font-weight: 600; }
+  main { max-width: 640px; margin: 20px auto; padding: 0 12px; }
+  .carte { background: #fff; border: 1px solid #dadce0; border-radius: 8px; padding: 20px; margin-bottom: 12px; overflow-wrap: anywhere; }
+  .titre { border-top: 8px solid #5b3cc4; }
+  h1, h2, h3 { margin: 0 0 12px; } h1 { font-size: 1.6rem; } h2 { font-size: 1.1rem; } h3 { font-size: 1rem; font-weight: 500; }
+  input[type=text], input[type=password], input[type=date], textarea, select { width: 100%; padding: 9px; font: inherit; border: 1px solid #bbb; border-radius: 6px; }
+  label { display: block; margin: 8px 0; }
+  .principal, .secondaire { padding: 9px 18px; border-radius: 6px; font: inherit; cursor: pointer; border: 1px solid #5b3cc4; }
+  .principal { background: #5b3cc4; color: #fff; } .secondaire { background: #fff; color: #5b3cc4; }
+  .requis { color: #c5221f; } .aide { color: #5f6368; font-size: .9rem; }
+  #message { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #202124; color: #fff; padding: 10px 16px; border-radius: 6px; }
+</style>
+</head>
+<body>
+<header><nav>
+  <button data-onglet="questions">Questions</button>
+  <button data-onglet="reponses">Réponses</button>
+  <button data-onglet="parametres">Paramètres</button>
+</nav></header>
+<main></main>
+<div id="message" role="status" hidden></div>
+<script>
+const main = document.querySelector('main');
+const TYPES = { court: 'Réponse courte', long: 'Paragraphe', unique: 'Choix unique', multiple: 'Cases à cocher', date: 'Date', fichier: 'Pièce jointe' };
+let motDePasse = '', onglet = 'questions', timer;
+
+// Crée un élément. Le texte passe par textContent : pas d'injection HTML.
+function el(tag, props = {}, ...enfants) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...enfants.filter(Boolean));
+  return e;
+}
+function message(texte) {
+  const m = document.getElementById('message');
+  m.textContent = texte; m.hidden = false;
+  clearTimeout(timer); timer = setTimeout(() => m.hidden = true, 3500);
+}
+async function api(url, method = 'GET', body) {
+  const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json', 'X-Password': encodeURIComponent(motDePasse) }, body: body && JSON.stringify(body) });
+  if (!r.ok) {
+    const erreur = new Error((await r.json().catch(() => ({}))).erreur || 'Erreur.');
+    erreur.status = r.status; throw erreur;
+  }
+  return r;
+}
+const bouton = (texte, action, classe = 'secondaire') =>
+  el('button', { type: 'button', className: classe, textContent: texte, onclick: () => action().catch(e => message(e.message)) });
+
+async function afficher(nom = onglet) {
+  onglet = nom;
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('actif', b.dataset.onglet === nom));
+  try {
+    if (nom !== 'questions' && !motDePasse) return connexion();
+    const contenu = await ({ questions, reponses, parametres })[nom]();
+    if (onglet === nom) main.replaceChildren(...contenu);
+  } catch (e) {
+    if (e.status === 401) { motDePasse = ''; connexion(); }
+    message(e.message);
+  }
+}
+
+function connexion() {
+  const champ = el('input', { type: 'password', placeholder: 'Mot de passe', required: true });
+  const form = el('form', { className: 'carte' },
+    el('h2', { textContent: 'Espace administrateur' }), champ,
+    el('p', {}, el('button', { className: 'principal', textContent: 'Entrer' })));
+  form.onsubmit = e => { e.preventDefault(); motDePasse = champ.value; afficher(); };
+  main.replaceChildren(form);
+}
+
+const enBase64 = fichier => new Promise((ok, ko) => {
+  const r = new FileReader();
+  r.onload = () => ok({ nom: fichier.name, data: r.result.split(',')[1] || '' });
+  r.onerror = () => ko(new Error('Lecture du fichier impossible.'));
+  r.readAsDataURL(fichier);
+});
+
+async function questions() {
+  const { titre, questions } = await (await api('/api/form')).json();
+  const entete = el('div', { className: 'carte titre' }, el('h1', { textContent: titre }));
+  if (!questions.length) return [entete, el('div', { className: 'carte', textContent: 'Aucune question pour le moment. Ajoutes-en dans « Paramètres ».' })];
+
+  const lecteurs = {};
+  const cartes = questions.map(q => {
+    const carte = el('div', { className: 'carte' },
+      el('h3', {}, q.texte, q.obligatoire && el('span', { className: 'requis', textContent: ' *' })));
+    const requis = q.obligatoire;
+    if (q.type === 'unique' || q.type === 'multiple') {
+      const cases = q.choix.map(c => el('input', { type: q.type === 'unique' ? 'radio' : 'checkbox', name: q.id, value: c, required: requis && q.type === 'unique' }));
+      cases.forEach((c, i) => carte.append(el('label', {}, c, ' ' + q.choix[i])));
+      lecteurs[q.id] = () => {
+        const v = cases.filter(c => c.checked).map(c => c.value);
+        return q.type === 'unique' ? v[0] : v;
+      };
+    } else if (q.type === 'fichier') {
+      const champ = el('input', { type: 'file', required: requis });
+      carte.append(champ, el('p', { className: 'aide', textContent: '3 Mo maximum au total.' }));
+      lecteurs[q.id] = async () => {
+        const f = champ.files[0];
+        if (!f) return null;
+        if (f.size > 3 * 1024 * 1024) throw new Error('Fichier trop lourd (3 Mo max).');
+        return enBase64(f);
+      };
+    } else {
+      const champ = q.type === 'long' ? el('textarea', { rows: 4 }) : el('input', { type: q.type === 'date' ? 'date' : 'text' });
+      champ.required = requis;
+      champ.setAttribute('aria-label', q.texte);
+      carte.append(champ);
+      lecteurs[q.id] = () => champ.value;
+    }
+    return carte;
+  });
+
+  const envoyer = el('button', { className: 'principal', textContent: 'Envoyer' });
+  const form = el('form', {}, ...cartes, envoyer);
+  form.onsubmit = async e => {
+    e.preventDefault();
+    envoyer.disabled = true;
+    try {
+      const valeurs = {};
+      const poids = [...form.querySelectorAll('input[type=file]')].reduce((t, c) => t + (c.files[0]?.size || 0), 0);
+      if (poids > 3 * 1024 * 1024) throw new Error('Pièces jointes trop lourdes (3 Mo max au total).');
+      for (const id in lecteurs) valeurs[id] = await lecteurs[id]();
+      await api('/api/reponses', 'POST', { valeurs });
+      form.reset(); message('Réponse envoyée, merci !');
+    } catch (err) { message(err.message); }
+    envoyer.disabled = false;
+  };
+  return [entete, form];
+}
+
+async function telecharger(v) {
+  const blob = await (await api('/api/fichiers/' + v.fichier)).blob();
+  const a = el('a', { href: URL.createObjectURL(blob), download: v.nom });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+async function reponses() {
+  const liste = await (await api('/api/reponses')).json();
+  const entete = el('div', { className: 'carte titre' }, el('h2', { textContent: liste.length + ' réponse(s)' }), bouton('Actualiser', () => afficher()));
+  return [entete, ...liste.slice().reverse().map(r => el('div', { className: 'carte' },
+    el('p', { className: 'aide', textContent: new Date(r.date).toLocaleString('fr-FR') }),
+    ...r.items.map(i => el('div', {},
+      el('h3', { textContent: i.question }),
+      el('p', {}, i.valeur === null ? '—'
+        : i.type === 'fichier' ? bouton('Télécharger ' + i.valeur.nom, () => telecharger(i.valeur))
+        : Array.isArray(i.valeur) ? i.valeur.join(', ') : i.valeur))),
+    bouton('Supprimer', async () => {
+      if (!confirm('Supprimer cette réponse ?')) return;
+      await api('/api/reponses/' + r.id, 'DELETE'); await afficher();
+    })))];
+}
+
+async function parametres() {
+  const { titre, questions } = await (await api('/api/form')).json();
+  await api('/api/reponses'); // vérifie le mot de passe
+
+  const champTitre = el('input', { type: 'text', value: titre });
+  const carteTitre = el('div', { className: 'carte titre' }, el('h2', { textContent: 'Titre du formulaire' }), champTitre,
+    el('p', {}, bouton('Enregistrer', async () => { await api('/api/titre', 'PUT', { titre: champTitre.value }); message('Titre enregistré.'); })));
+
+  const texte = el('input', { type: 'text', required: true });
+  const type = el('select', {}, ...Object.entries(TYPES).map(([value, textContent]) => el('option', { value, textContent })));
+  const choix = el('textarea', { rows: 4 });
+  const blocChoix = el('label', { hidden: true }, 'Choix possibles (un par ligne)', choix);
+  const obligatoire = el('input', { type: 'checkbox' });
+  type.onchange = () => blocChoix.hidden = !['unique', 'multiple'].includes(type.value);
+  const form = el('form', { className: 'carte' },
+    el('h2', { textContent: 'Ajouter une question' }),
+    el('label', {}, 'Question', texte),
+    el('label', {}, 'Comment répondre ?', type),
+    blocChoix,
+    el('label', {}, obligatoire, ' Réponse obligatoire'),
+    el('button', { className: 'principal', textContent: 'Ajouter' }));
+  form.onsubmit = async e => {
+    e.preventDefault();
+    try {
+      await api('/api/questions', 'POST', { texte: texte.value, type: type.value, choix: choix.value.split('\n'), obligatoire: obligatoire.checked });
+      await afficher(); message('Question ajoutée.');
+    } catch (err) { message(err.message); }
+  };
+
+  return [carteTitre, form, ...questions.map(q => el('div', { className: 'carte' },
+    el('h3', { textContent: q.texte }),
+    el('p', { className: 'aide', textContent: TYPES[q.type] + (q.obligatoire ? ' · obligatoire' : '') + (q.choix.length ? ' · ' + q.choix.join(', ') : '') }),
+    bouton('Supprimer', async () => {
+      if (!confirm('Supprimer cette question ?')) return;
+      await api('/api/questions/' + q.id, 'DELETE'); await afficher();
+    })))];
+}
+
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => afficher(b.dataset.onglet));
+afficher();
+</script>
+</body>
+</html>
